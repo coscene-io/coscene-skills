@@ -18,6 +18,13 @@ Action (runs container, HTTP, or Ray Python steps)
 Output (depends on runtime and output settings)
 ```
 
+## Inspect an ActionRun
+
+An ActionRun is one invocation of an action. A batch can contain many JobRuns,
+each with its own record, state and logs. Use `cocli action list-run` to find
+the parent, then `cocli action list-job-runs` (v1.8.1+) to inspect its jobs.
+See [filtering failures and reading logs](../cocli/actions.md#inspect-job-runs).
+
 ## Action Anatomy
 
 An action (动作) is the fundamental building block. Each action has:

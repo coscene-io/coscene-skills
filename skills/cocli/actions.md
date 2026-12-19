@@ -331,40 +331,13 @@ delete of an already-gone action still reports success.
 
 ## Discover Actions
 
-List all actions available in the current project.
+List action resource names and titles in the current project:
 
 ```bash
-cocli action list -o json
+cocli action list -o json | jq -c '.actions[]? | {name, title: .spec.name}'
 ```
 
-**Output shape:**
-
-```json
-[
-  {
-    "name": "actions/abc-123",
-    "displayName": "Decompress File",
-    "description": "Decompress uploaded archives",
-    "parameters": [
-      {"key": "input_format", "defaultValue": "zip"}
-    ]
-  },
-  {
-    "name": "actions/def-456",
-    "displayName": "YOLO Inference",
-    "description": "Run object detection on camera frames",
-    "parameters": [
-      {"key": "model", "defaultValue": "yolov8n"},
-      {"key": "threshold", "defaultValue": "0.5"}
-    ]
-  }
-]
-```
-
-**Key fields:**
-- `name` — action identifier, pass to `action run`
-- `displayName` — human-readable label
-- `parameters` — array of parameter definitions with keys and default values
+Pass `.name` to `action run`. Inspect `.spec.parameters` for parameter definitions and defaults.
 
 **Flags:**
 
@@ -513,85 +486,80 @@ entirely.
 
 ## Monitor Runs
 
-List action execution runs, optionally filtered by record.
+`action list-run` lists **parent ActionRuns**, not their jobs. Set `PROJECT` to the
+project slug. For a URL ending in `/action-runs/<uuid>`, use the UUID as `RUN`.
+Otherwise match the action, record and submission time; do not assume the
+first result is the intended run.
 
 ```bash
-# All runs in the project
-cocli action list-run -o json
+set -o pipefail
+cocli action list-run -p "$PROJECT" -o json |
+  jq -c '.actionRuns[]? | {name, action: .action.name, createTime, state, progress}'
 
-# Runs for a specific record
-cocli action list-run -r records/abc-123 -o json
+# Optional: restrict parent runs to a known record.
+cocli action list-run -p "$PROJECT" -r "$RECORD" -o json
 ```
-
-**Flags:**
-
-| Flag | Long | Description |
-|---|---|---|
-| `-p` | `--project` | Project slug |
-| `-r` | `--record` | Filter by record name |
-| `-v` | `--verbose` | Verbose output |
-| `-o` | `--output` | Output format (`json`) |
-
-**Output shape:**
-
-```json
-[
-  {
-    "name": "actionRuns/run-789",
-    "action": "actions/yolo-inference",
-    "record": "records/abc-123",
-    "state": "SUCCEEDED",
-    "createTime": "2026-04-28T15:00:00Z",
-    "endTime": "2026-04-28T15:05:00Z"
-  }
-]
-```
-
-**Key fields:**
-- `state` — `PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`, `ABORTED`
-- `name` — run identifier
-- `action` — which action was executed
-- `record` — which record it operated on
 
 ### Polling Pattern
 
-Poll `action list-run` in a loop until the run reaches a terminal state:
+Set `RUN` to the confirmed UUID or full `projects/<project>/actionRuns/<uuid>`
+resource name. Stop on a CLI error or a missing run.
 
 ```bash
-ACTION="actions/yolo-inference"
-RECORD="records/abc-123"
-
-# Submit
-cocli action run "$ACTION" "$RECORD" -P model=yolov8n -f
-
-# Poll
+set -o pipefail
 while true; do
-  STATE=$(cocli action list-run -r "$RECORD" -o json | jq -r '.[0].state')
-  echo "$(date +%H:%M:%S) — $STATE"
+  STATE=$(cocli action list-run -p "$PROJECT" -o json |
+    jq -er --arg run "$RUN" '.actionRuns[]? |
+      select(.name == $run or (.name | endswith("/" + $run))) | .state') || exit 1
+  echo "$STATE"
   case "$STATE" in
-    SUCCEEDED)
-      echo "Run completed successfully."
-      break
-      ;;
-    FAILED)
-      echo "Run failed. Check logs in coScene web UI."
-      exit 1
-      ;;
-    ABORTED)
-      echo "Run was aborted."
-      break
-      ;;
-    *)
-      sleep 15
-      ;;
+    SUCCEEDED|FAILED|ABORTED) break ;;
+    *) sleep 15 ;;
   esac
 done
 ```
 
-**Notes on polling:**
-- `.[0]` assumes most-recent run is first. If multiple actions target the same record, filter by action name: `jq '.[] | select(.action == "actions/yolo-inference") | .state'`
-- Poll interval of 10-15 seconds is reasonable. Actions typically take minutes to hours.
-- There is no webhook or callback mechanism for run completion via CLI. Polling is the only option.
+## Inspect Job Runs
+
+Use **coCLI v1.8.1+**. Check `cocli action list-job-runs --help` if the version
+is unclear. Older clients can read logs but may scan every page for one job;
+see [Update](./setup.md#update) if the list command is missing.
+
+```bash
+set -o pipefail
+# First 1,000 jobs, regardless of state.
+cocli action list-job-runs "$RUN" -p "$PROJECT" --limit 1000 -o json
+
+# All failed jobs, including those beyond the first 1,000.
+cocli action list-job-runs "$RUN" -p "$PROJECT" --state FAILED -o json |
+  jq -c '.jobRuns[]? | {number, name, record, state}'
+
+# Read the 1,000th job, optionally restricting logs to a DAG node.
+cocli action logs "$RUN" -p "$PROJECT" -j 1000
+cocli action logs "$RUN" -p "$PROJECT" -j 1000 --node "$NODE"
+```
+
+- The CLI follows server tokens in pages of up to 100. No manual page flags are needed.
+  `--state` filters locally **before** `--limit`: `--state FAILED --limit 10` returns
+  the first ten failures, not failures among the first ten jobs. Zero or omitted
+  limit means all matches, which may require reading every page.
+- Output formats: `table` (default), `json`, `yaml`, `csv`. In JSON, `number` and
+  `totalSize` are strings. `totalSize` counts returned matches, not all jobs in
+  the parent. Use `(.jobRuns // []) | length` for a count, including empty results.
+- `logs -j` selects a 1-based position in the original list and stops fetching
+  pages once it reaches that job. Never renumber filtered rows. To confirm a
+  position by job resource name, set `JOB_NAME` to the job's full `.name` and
+  look it up in the unfiltered list:
+
+  ```bash
+  cocli action list-job-runs "$RUN" -p "$PROJECT" -o json |
+    jq -er --arg job "$JOB_NAME" '(.jobRuns // []) | to_entries[] |
+      select(.value.name == $job) | .key + 1'
+  ```
+
+- If the CLI reports a missing or repeated page token, stop and report the
+  incomplete query. The server must support continuation tokens. For a live
+  run, report the observation time; jobs can change state during a scan.
 
 ---
 
