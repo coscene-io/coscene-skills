@@ -140,12 +140,13 @@ cocli record list --labels "env=prod" --labels "promoted=true" --all -o json | j
 Upload data, run an action, poll for completion, check result.
 
 ```bash
+set -eo pipefail
 # Step 1: Create record and upload
 RECORD=$(cocli record create -t "Processing input" -o json | jq -r '.name')
 cocli record upload "$RECORD" ./input_data -P 8 --no-tty
 
 # Step 2: Discover available actions
-cocli action list -o json | jq -c '.[] | {name, displayName}'
+cocli action list -o json | jq -c '.actions[]? | {name, title: .spec.name}'
 # Pick the action name from output
 
 # Step 3: Run the action (ASYNC — exits immediately on submission)
@@ -153,13 +154,27 @@ ACTION="actions/my-processor"
 cocli action run "$ACTION" "$RECORD" -P model=yolo -P threshold=0.5 -f
 # Exit 0 = SUBMITTED, NOT COMPLETED.
 
-# Step 4: Poll for completion
+# Step 4: Identify the submitted run by record, action and creation time.
+cocli action list-run -r "$RECORD" -o json |
+  jq -c '.actionRuns[]? | {name, action: .action.name, createTime, state}'
+```
+
+Set `RUN` to the confirmed full `.name` from step 4, then poll that run:
+
+```bash
+set -eo pipefail
+: "${RUN:?Set RUN to the full ActionRun resource name}"
 while true; do
-  STATUS=$(cocli action list-run -r "$RECORD" -o json | jq -r '.[0].state')
+  STATUS=$(cocli action list-run -r "$RECORD" -o json |
+    jq -er --arg run "$RUN" '.actionRuns[]? | select(.name == $run) | .state')
   echo "Status: $STATUS"
   case "$STATUS" in
     SUCCEEDED) echo "Action completed successfully."; break ;;
-    FAILED)    echo "Action failed. Check logs in UI."; exit 1 ;;
+    FAILED)
+      cocli action list-job-runs "$RUN" --state FAILED -o json |
+        jq -c '.jobRuns[]? | {number, name, record}'
+      exit 1 ;;
+    ABORTED) echo "Action was aborted."; exit 1 ;;
     *)         sleep 10 ;;  # RUNNING, PENDING, etc.
   esac
 done
@@ -171,8 +186,7 @@ cocli record file list "$RECORD" -R -o json | jq '.'
 **What can go wrong:**
 - Step 3: Without `-f` and either `-P` or `--skip-params`, command hangs waiting for interactive input. Note: `-P` and `--skip-params` are mutually exclusive.
 - Step 3: Exit 0 does NOT mean the action succeeded — it means it was submitted. Always poll.
-- Step 4: `.[0]` assumes the most recent run is first. Filter by action name if multiple actions target the same record.
-- Step 4: If status stays `RUNNING` indefinitely, check action logs in the web UI.
+- Step 4: To investigate failures or a stalled run, [inspect JobRuns](./actions.md#inspect-job-runs) with v1.8.1+ and use `cocli action logs "$RUN" -j "$INDEX"` with the original 1-based job index.
 
 ---
 

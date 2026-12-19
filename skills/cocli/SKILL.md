@@ -21,7 +21,7 @@ Read on-demand — not on every invocation.
 | `./setup.md` | Preflight reports non-OK status, or user needs install/profile/prefs setup |
 | `./records.md` | Working with record lifecycle, file operations, or moments |
 | `./workflows.md` | Building multi-step workflows or following templates |
-| `./actions.md` | Creating, running, or monitoring actions, including Ray Python targets, input bindings, and record concurrency |
+| `./actions.md` | Creating or running actions (including Ray), listing JobRuns, filtering failures, and reading logs |
 
 ## Sister Skill
 
@@ -206,6 +206,8 @@ Task-to-command routing. Not flag-complete — run `cocli <cmd> --help` for full
 | **Run one action over many records (default for any multi-record ask)** | `cocli action run <action> -p <slug> -s '<json-logic>' -P key=val -f` (cocli ≥ v1.7.7; dry-run the query with `record list -s` first; mutex with `<record>`) | No |
 | List action runs | `cocli action list-run -o json` | Yes |
 | List runs for a record | `cocli action list-run -r <record> -o json` | Yes |
+| List the first 1,000 jobs in one run (v1.8.1+) | `cocli action list-job-runs <action-run> -p <slug> --limit 1000 -o json` | Yes |
+| List all failed jobs in one run (v1.8.1+) | `cocli action list-job-runs <action-run> -p <slug> --state FAILED -o json` | Yes |
 | Cancel an action run (async; confirm the exact target before `-f`) | `cocli action cancel-run <action-run> -p <slug> -f` | No |
 | Print a run's logs (running → live pod logs, finished → archived log, same command) | `cocli action logs <action-run> -p <slug>` | No |
 | Follow live logs, wait for the run to start | `cocli action logs <action-run> -p <slug> -f` | No |
@@ -302,6 +304,12 @@ Over Many Records.
    run live (waits if it hasn't started). Once the run finishes, the archived log is printed
    automatically, so the same command works mid-run or after completion.
 
+**Investigate a failed or large run:**
+
+1. Use the ActionRun UUID from the URL or match the exact run in `.actionRuns[]`. Do not use its display number.
+2. Use [list-job-runs](./actions.md#inspect-job-runs) for child jobs. It pages automatically; 100 is the page size, not a total cap. Omit `--limit` for all matches.
+3. For a known job index use `cocli action logs <action-run> -p <slug> -j <index>`. The index is 1-based in the **unfiltered** list, not the row number in the failed subset.
+
 **Cancel a running action:**
 
 1. Identify the exact run with `cocli action list-run -o json`.
@@ -332,7 +340,7 @@ Go to Preflight section above.
 
 ### Commands with `-o json`
 
-Parse JSON directly. Common examples: `action list`, `action list-run`,
+Parse JSON directly. Common examples: `action list`, `action list-run`, `action list-job-runs`,
 `action get`, `action update`, `project list`, `project create`, `project file list`, `record list`,
 `record create`, `record describe`, `record file list`, `record moment list`,
 `user list`, `user get`, `role list`, `registry create-credential`.
@@ -346,8 +354,10 @@ Common JSON shapes:
 // Describe/get → single object
 {"name": "projects/abc-123/records/def-456", "title": "Drive 42", "labels": {"env": "prod"}, ...}
 
-// Action list-run → array with status field
-[{"name": "actionRuns/xyz", "state": "SUCCEEDED", ...}]
+// Action commands return objects; repeated fields can be absent when empty.
+{"actions": [{"name": "projects/p/actions/a", "spec": {"name": "Detect"}}]}
+{"actionRuns": [{"name": "projects/p/actionRuns/r", "state": "RUNNING"}]}
+{"jobRuns": [{"number": "101", "state": "FAILED", "record": "projects/p/records/x"}], "totalSize": "1"}
 ```
 
 Key fields to extract:
@@ -408,7 +418,8 @@ These are hard rules. Do not reason around them.
 | Exit 1 + "not found" | Wrong resource name/ID | Verify with `record list` or `action list` |
 | Exit 1 + "permission" | User lacks access | Check role with `user get`, request access |
 | Upload stalls or is slow | Default parallelism | Increase `-P` (parallel) and tune `-s` (part-size) |
-| Action run fails | Bad params or wrong action name | Run `action list -o json` first; check `-P key=val` pairs |
+| Action run fails | One or more jobs may have failed | [Inspect JobRuns](./actions.md#inspect-job-runs) and check the relevant job logs |
+| Incomplete job run list or repeated page token | Server pagination did not advance | Report incomplete results, not a 100-job cap or zero failures. Check server support for continuation tokens. |
 | Action run returns 0 but nothing happened | action run is ASYNC | Poll `action list-run -r <record> -o json` for actual status |
 | "interactive input" error | Missing `-f`, `-P`, or `--skip-params` | Add `-f` and either `-P key=val` or `--skip-params` to action run; `--no-tty` to uploads |
 | Record search returns empty | Wrong project context | Verify project with `cocli login current`; try `--all` flag |
